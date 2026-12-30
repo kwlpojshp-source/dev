@@ -2,34 +2,18 @@
 -- Run the same CONFIG on every account in the same server.
 -- Only listed usernames / numeric UserIds are trusted (not DisplayName).
 -- Stop: getgenv().AutoTrade.stop()
--- AutoTrade Main Core (Loader-compatible; Storm removed)
--- Run the CONFIG loader first. This file reads getgenv().AutoTradeConfig.
-
+-- Main Core: CONFIG is supplied by the separate CONFIG Loader.
 local runtime = (type(getgenv) == "function" and getgenv()) or _G
 local CONFIG = runtime.AutoTradeConfig
 if type(CONFIG) ~= "table" then
-    warn("[AutoTrade] Missing AutoTradeConfig. Run the CONFIG loader first.")
+    warn("[AutoTrade] Missing AutoTradeConfig. Run the CONFIG Loader first.")
     return
 end
 
-local requiredTables = { "givers", "fruits", "travel" }
-for _, key in ipairs(requiredTables) do
-    if type(CONFIG[key]) ~= "table" then
-        warn("[AutoTrade] Invalid AutoTradeConfig: " .. key .. " must be a table.")
-        return
-    end
-end
-
-if type(CONFIG.receiver) ~= "string" or CONFIG.receiver == "" then
-    warn("[AutoTrade] Invalid AutoTradeConfig: receiver is missing.")
+if type(CONFIG.givers) ~= "table" or CONFIG.receiver == nil then
+    warn("[AutoTrade] Invalid AutoTradeConfig: givers/receiver is missing.")
     return
 end
-
-if #CONFIG.givers == 0 then
-    warn("[AutoTrade] Invalid AutoTradeConfig: givers is empty.")
-    return
-end
-
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -101,7 +85,6 @@ local role = isReceiver and "receiver" or "giver"
 
 local totals = { trades = 0, points = 0, chocolate = 0, fruits = 0 }
 local completedByGiver = {}
-
 
 -- Shared rendezvous: use the game's Travel RemoteEvent to go to Trees.
 -- No farm ownership / Spawn proximity requirement.
@@ -326,19 +309,14 @@ end
 
 local function fruitTools(secured)
     local list = {}
-    -- Build the container list explicitly: ipairs stops at the first nil entry.
+    local containers = {}
     local backpack = localPlayer:FindFirstChildOfClass("Backpack")
     local character = localPlayer.Character
-    if backpack then
-        for _, tool in ipairs(backpack:GetChildren()) do
-            if tool:IsA("Tool") and typeof(tool:GetAttribute("Fruit")) == "string"
-                and (not secured or tool:GetAttribute("Secured") == true) then
-                table.insert(list, tool)
-            end
-        end
-    end
-    if character then
-        for _, tool in ipairs(character:GetChildren()) do
+    if backpack then table.insert(containers, backpack) end
+    if character then table.insert(containers, character) end
+
+    for _, container in ipairs(containers) do
+        for _, tool in ipairs(container:GetChildren()) do
             if tool:IsA("Tool") and typeof(tool:GetAttribute("Fruit")) == "string"
                 and (not secured or tool:GetAttribute("Secured") == true) then
                 table.insert(list, tool)
@@ -350,41 +328,24 @@ end
 
 function countAllFruitTools() return #fruitTools(false) end
 
--- giver: all fruits matching mutation and Giant, regardless of fruit name or Secured state (max 8 per trade)
-local wantedFruitNames = {}
-for _, name in ipairs(FRUITS.names or {}) do
-    wantedFruitNames[string.lower(tostring(name))] = true
+-- giver: send a fruit when EITHER its Mutation is wanted OR its Giant meets minGiant.
+-- Giver selection intentionally does not require the Secured attribute.
+local function giverFruitMatches(mutation, giant)
+    local mutationOK = type(mutation) == "string" and wantMutation[string.lower(mutation)] == true
+    local minGiant = tonumber(FRUITS.minGiant)
+    local giantValue = tonumber(giant)
+    local giantOK = minGiant ~= nil and giantValue ~= nil and giantValue >= minGiant
+    return mutationOK or giantOK
 end
 
 local function pickGiveFruits()
     local picked = {}
     if not FRUITS.enabled then return picked end
-    local scanned, nameMatches, mutationMatches, giantMatches = 0, 0, 0, 0
-    local allFruitTools = fruitTools(false)
-    for _, tool in ipairs(allFruitTools) do
-        scanned += 1
-        local fruit = tostring(tool:GetAttribute("Fruit") or "")
-        local mutation = tool:GetAttribute("Mutation")
-        local giant = tonumber(tool:GetAttribute("Giant"))
-        local nameOk = next(wantedFruitNames) == nil or wantedFruitNames[string.lower(fruit)] == true
-        local mutationOk = type(mutation) == "string" and wantMutation[string.lower(mutation)] == true
-        local giantOk = FRUITS.minGiant == nil or (giant ~= nil and giant >= FRUITS.minGiant)
-        if nameOk then nameMatches += 1 end
-        if nameOk and mutationOk then mutationMatches += 1 end
-        if nameOk and mutationOk and giantOk then
-            giantMatches += 1
+    for _, tool in ipairs(fruitTools(false)) do
+        if giverFruitMatches(tool:GetAttribute("Mutation"), tool:GetAttribute("Giant")) then
             table.insert(picked, tool)
             if #picked >= MAX_ITEMS then break end
-        elseif CONFIG.debug then
-            log("Skip fruit", fruit, "Mutation=", tostring(mutation), "Giant=", tostring(giant),
-                "NameOK=", tostring(nameOk),
-                "MutationOK=", tostring(mutationOk), "GiantOK=", tostring(giantOk))
         end
-    end
-    if CONFIG.debug then
-        log("Giver fruit scan", "tools=", scanned, "name=", nameMatches,
-            "mutation=", mutationMatches,
-            "eligible=", giantMatches, "selected=", #picked)
     end
     return picked
 end
@@ -448,13 +409,12 @@ local function receiverOfferAllowed(theirs)
     return true
 end
 
--- receiver side: the giver may only offer coins and fruits that pass the mutation / Giant filter
+-- receiver side: validate incoming fruits with the SAME Mutation-OR-Giant rule as the giver.
 local function giverOfferAllowed(theirs)
     if type(theirs) ~= "table" then return true end
     if not noPetsOrEggs(theirs) then return false end
     for _, entry in ipairs(theirs.fruits or {}) do
-        if not (type(entry.Mutation) == "string" and wantMutation[string.lower(entry.Mutation)]) then return false end
-        if entry.Giant ~= nil and (tonumber(entry.Giant) or 0) < (FRUITS.minGiant or 0) then return false end
+        if not giverFruitMatches(entry.Mutation, entry.Giant) then return false end
     end
     return true
 end
@@ -652,7 +612,7 @@ local function runGiver()
         if os.clock() - started > CONFIG.maxWaitSeconds then
             if currentTrade then cancel() end
             state.stop()
-            localPlayer:Kick("[AutoTrade] Giver timed out.")
+            localPlayer:Kick("[AutoTrade] Maximum wait time reached.")
             return
         end
 
@@ -671,15 +631,7 @@ local function runGiver()
                         chocolate = amountToGive(CONFIG.chocolate, attr("Chocolate"), CONFIG.keepChocolate),
                         fruits = pickGiveFruits(),
                     }
-                    if plan.points <= 0 and plan.chocolate <= 0 and #plan.fruits == 0 then
-                        if FRUITS.enabled then
-                            status("Waiting for eligible secured fruits")
-                            task.wait(1)
-                            continue
-                        else
-                            break
-                        end
-                    end
+                    if plan.points <= 0 and plan.chocolate <= 0 and #plan.fruits == 0 then break end
                     -- after the first trade keep going only while matching fruits remain (Time Points keep growing)
                     if FRUITS.enabled and totals.trades > 0 and #plan.fruits == 0 then break end
                     local receiver = findPlayer(CONFIG.receiver)
@@ -699,16 +651,8 @@ local function runGiver()
     end
     if state.alive then
         state.stop()
-        localPlayer:Kick("[AutoTrade] Giver completed.")
+        localPlayer:Kick("[AutoTrade] Giver finished.")
     end
-end
-
-local function allGiversCompleted()
-    if CONFIG.maxTrades <= 0 then return false end
-    for _, entry in ipairs(CONFIG.givers) do
-        if (completedByGiver[identity(entry)] or 0) < CONFIG.maxTrades then return false end
-    end
-    return #CONFIG.givers > 0
 end
 
 local function runReceiver()
@@ -716,9 +660,8 @@ local function runReceiver()
         tickTrade()
         if state.alive and not tradeState and not pending and not settling then
             if ensureTravel() then status("Waiting for listed givers") end
-            local idleLimit = tonumber(CONFIG.receiverIdleKickSeconds) or 300
-            idleLimit = math.max(30, idleLimit)
-            if idleLimit > 0 and os.clock() - lastTradeAt >= idleLimit then
+            local idleLimit = math.max(30, tonumber(CONFIG.receiverIdleKickSeconds) or 300)
+            if os.clock() - lastTradeAt >= idleLimit then
                 state.stop()
                 localPlayer:Kick("[AutoTrade] Receiver idle timeout.")
                 return
